@@ -353,6 +353,52 @@ function escapeLike(value: string): string {
   return value.replace(/[=%_]/g, match => `=${match}`);
 }
 
+let nonAsciiCapitals: [capital: string, lower: string][] | undefined;
+
+/**
+ * Every non-ASCII character JavaScript lowercases to something else (Á, Ж, Σ, İ, the Kelvin sign…),
+ * with its lowercase. SQLite's `lower()` changes ASCII letters only. Cased scripts all sit below
+ * U+20000.
+ */
+function nonAsciiCapitalTable(): [string, string][] {
+  if (!nonAsciiCapitals) {
+    nonAsciiCapitals = [];
+    for (let cp = 0x80; cp < 0x20000; cp++) {
+      const char = String.fromCodePoint(cp);
+      const lower = char.toLowerCase();
+      if (lower !== char) nonAsciiCapitals.push([char, lower]);
+    }
+  }
+  return nonAsciiCapitals;
+}
+
+/** Whether some match of `word` in lowercased text can use part of `lower`, the lowercase of one capital. */
+function lowerCanJoinMatch(lower: string, word: string): boolean {
+  if (word.includes(lower) || lower.includes(word)) return true;
+  for (let cut = 1; cut < lower.length; cut++) {
+    if (word.startsWith(lower.slice(cut)) || word.endsWith(lower.slice(0, cut))) return true;
+  }
+  return false;
+}
+
+/**
+ * SQL that lowercases `column` the way JavaScript does for the given search words, so a stored
+ * "Área" or "Возврат" matches "área" or "возврат" (#31774). `lower()` folds ASCII; each non-ASCII
+ * capital that could take part in a match of some word is folded with `replace()`. Capitals that
+ * can't are left alone, so an ASCII query pays nothing extra unless it could match through the
+ * Kelvin sign or a dotted capital I. One gap remains: JavaScript lowercases a word-final Σ to ς,
+ * and this folds every Σ to σ.
+ */
+export function jsLowerSql(column: string, words: string[]): string {
+  let sql = `lower(COALESCE(${column}, ''))`;
+  for (const [capital, lower] of nonAsciiCapitalTable()) {
+    if (words.some(word => lowerCanJoinMatch(lower, word))) {
+      sql = `replace(${sql}, '${capital.replace(/'/g, "''")}', '${lower.replace(/'/g, "''")}')`;
+    }
+  }
+  return sql;
+}
+
 interface Fragment {
   sql: string;
   args: InValue[];
@@ -2029,7 +2075,11 @@ export class LibSQLKnowledgePages implements KnowledgePageStore {
     const readable = pageReadable('p', input.read);
     const scopeFilter = input.scopeIds ? ` AND p.scopeId IN (SELECT value FROM json_each(?))` : '';
     const scopeArgs: InValue[] = input.scopeIds ? [jsonList(input.scopeIds)] : [];
-    const field = (column: string) => `lower(COALESCE(${column}, '')) LIKE ? ESCAPE '='`;
+    const folded = new Map<string, string>();
+    const field = (column: string) => {
+      if (!folded.has(column)) folded.set(column, jsLowerSql(column, words));
+      return `${folded.get(column)} LIKE ? ESCAPE '='`;
+    };
     const pageMatch = words
       .map(() => `(${field('p.name')} OR ${field('p.description')} OR ${field('p.body')})`)
       .join(' OR ');
@@ -2051,7 +2101,8 @@ export class LibSQLKnowledgePages implements KnowledgePageStore {
     const hits: KnowledgePageSearchHit[] = pageRows.map(row => ({ type: 'page', page: toPage(row) }));
     if (hits.length >= limit) return hits;
     const noteVisible = noteReadable('n', input.read);
-    const noteHas = words.map(() => `lower(n.text) LIKE ? ESCAPE '='`);
+    const noteText = jsLowerSql('n.text', words);
+    const noteHas = words.map(() => `${noteText} LIKE ? ESCAPE '='`);
     const noteRows = await this.#query(
       this.#read,
       `SELECT n.* FROM "${T.notes}" n JOIN "${T.pages}" p ON p.id = n.pageId WHERE n.deletedAt IS NULL AND p.deletedAt IS NULL${scopeFilter} AND (${noteHas.join(' OR ')}) AND ${noteVisible.sql} ORDER BY (${noteHas.map(has => `(CASE WHEN ${has} THEN 1 ELSE 0 END)`).join(' + ')}) DESC, n.updatedAt DESC, n.id DESC LIMIT ?`,
