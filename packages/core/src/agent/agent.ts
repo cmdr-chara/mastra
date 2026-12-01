@@ -268,9 +268,9 @@ import {
   getRunRegistryEntry,
   ExtendedRunRegistry,
   endRunSpansWithError,
-  globalRunRegistry,
   markResumeInFlight,
   deleteRunRegistryEntry,
+  setRunRegistryEntry,
 } from './durable/run-registry';
 import { carrySegmentSpans, openedSegment } from './durable/segment-spans';
 import type { SegmentSpanData } from './durable/segment-spans';
@@ -13385,7 +13385,7 @@ export class Agent<
       registryEntry.messageList = messageList;
       registryEntry.agentId = this.id;
       this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
-      globalRunRegistry.set(runId, registryEntry);
+      setRunRegistryEntry(runId, registryEntry, this.#mastra);
       await this.attachStreamPublisher(runId, { threadId, resourceId });
 
       // Recovered runs run the agent's default lifecycle callbacks like stream() does, then the
@@ -13525,7 +13525,7 @@ export class Agent<
         this.executionRunRegistry.cleanup(runId);
       }
       if (getRunRegistryEntry(runId, this.#mastra) === registryEntry) {
-        globalRunRegistry.delete(runId);
+        deleteRunRegistryEntry(runId, this.#mastra);
       }
       if (settlement !== 'superseded') {
         await this.#reportRecoveryFailure(runId, error, executionFence.generation);
@@ -13927,7 +13927,10 @@ export class Agent<
     // another worker may have ended the open step already, so the worker that handles its failure ends it.
     const evented = this.executionEngine.resolveWorkflowEngine(this.workflowEngine, this.logger) === 'evented';
     const bus = this.#mastra?.pubsub ?? this.getPubSub();
-    endRunSpansWithError(runId, error, { endStep: !evented || !bus || !reachesOtherProcesses(bus) });
+    endRunSpansWithError(runId, error, {
+      mastra: this.#mastra,
+      endStep: !evented || !bus || !reachesOtherProcesses(bus),
+    });
     await runOutsideRunFenceScope(() =>
       emitErrorEvent(
         this.#executionStreamBus.forRun(this.__usesSharedRunLog()).pubsub,
@@ -14441,7 +14444,7 @@ export class Agent<
           this.executionRunRegistry.cleanup(runId);
         }
         if (getRunRegistryEntry(runId, this.#mastra) === registryEntry) {
-          globalRunRegistry.delete(runId);
+          deleteRunRegistryEntry(runId, this.#mastra);
           // The topic stays when the run's latest execution here (this one or a
           // later resume()) lost the run: whoever took it over writes to it.
           if (
@@ -15245,7 +15248,7 @@ export class Agent<
       registryEntry.agentId = this.id;
       this.executionRunRegistry.registerWithMessageList(runId, registryEntry, messageList, { threadId, resourceId });
       const globalRegistryEntry = { ...registryEntry, messageList };
-      globalRunRegistry.set(runId, globalRegistryEntry);
+      setRunRegistryEntry(runId, globalRegistryEntry, this.#mastra);
       await this.attachStreamPublisher(runId, { threadId, resourceId });
       const segment = methodType === 'stream' ? this.#beginSegment(runId) : undefined;
 
@@ -15264,7 +15267,7 @@ export class Agent<
           this.executionRunRegistry.cleanup(runId);
         }
         if (getRunRegistryEntry(runId, this.#mastra) === globalRegistryEntry) {
-          globalRunRegistry.delete(runId);
+          deleteRunRegistryEntry(runId, this.#mastra);
           if (
             !this.#unverifiedReaderFences.has(executionFence) &&
             (globalRegistryEntry.executionFence?.ownsRunTopics() ?? true)
@@ -16095,7 +16098,7 @@ export class Agent<
         streamCleanup?.();
         if (this.#releaseSegment(runId, segment, entry)) {
           if (getRunRegistryEntry(runId, this.#mastra) === globalEntryForAbort) {
-            globalRunRegistry.delete(runId);
+            deleteRunRegistryEntry(runId, this.#mastra);
             if (
               !this.#unverifiedReaderFences.has(executionFence) &&
               !lostResumeRace &&
@@ -17429,10 +17432,11 @@ export class Agent<
       threadId: preparation.threadId,
       resourceId: preparation.resourceId,
     });
-    globalRunRegistry.set(preparation.runId, {
-      ...preparation.registryEntry,
-      messageList: preparation.messageList,
-    });
+    setRunRegistryEntry(
+      preparation.runId,
+      { ...preparation.registryEntry, messageList: preparation.messageList },
+      this.#mastra,
+    );
 
     return {
       runId: preparation.runId,
