@@ -1,5 +1,22 @@
 # @mastra/pg
 
+## 1.39.0-alpha.8
+
+### Patch Changes
+
+- Fixed `@mastra/pg` silently losing default indexes when the configured `schemaName` is long enough to push a generated index name past PostgreSQL's 63-byte identifier limit. ([#32092](https://github.com/mastra-ai/mastra/pull/32092))
+
+  Index names are built as `<schemaNamePrefix><baseName>`, and nothing checked the resulting length. Once the generated prefix reaches 18 bytes, the scores index (`mastra_scores_trace_id_span_id_created_at_idx`) exceeded 63 bytes (a 17-byte prefix plus the separator and 45-byte base name is exactly 63, which is still valid); `CREATE INDEX` then failed, but the domain's default-index loop only logged the failure and continued, so the index was quietly missing. Exporting the schema threw instead: `exportSchemas()` calls `generateIndexSQL()`, which rejects the oversized name with `Invalid index name`. The cutoff is on the generated prefix rather than the raw `schemaName`: it is normally equal to the schema name, but a digit-leading schema gains an extra leading `_`, so a 17-byte digit-leading schema already overflows.
+
+  Generated default index names that would exceed 63 UTF-8 bytes are now normalized the same deterministic way the storage v2 workflow indexes already are: hash-truncated to the 63-byte limit. Index names that already fit are left byte-for-byte identical, including mixed case, so existing deployed schemas are unaffected.
+
+  `WorkflowDefinitionsPG` also exported less than it created: `init()` built `idx_workflow_definitions_status` while its `getExportDDL()` emitted only table DDL, for every schema length. Both paths now use one normalized definition source, so `exportSchemas()` output includes that index — a change to the exported schema surface, not only to long schema names. Custom index names are still validated and rejected when oversized — no change to that policy.
+
+  Fixes #31238.
+
+- Updated dependencies [[`ee2b8af`](https://github.com/mastra-ai/mastra/commit/ee2b8afe4148aef7e3d6ec5fe107d605ea308cc9), [`5b6b459`](https://github.com/mastra-ai/mastra/commit/5b6b459451adc0f5ec275facbd768fd64fb1db75), [`b301361`](https://github.com/mastra-ai/mastra/commit/b30136118c99e19364b284ddf428dfde0db44296), [`1fca5f5`](https://github.com/mastra-ai/mastra/commit/1fca5f5663ba9ebbfac5e404cb10cd8ee551102d), [`06bb991`](https://github.com/mastra-ai/mastra/commit/06bb991846cd9b703ce25713e8f0d4c858b10326), [`a6860f9`](https://github.com/mastra-ai/mastra/commit/a6860f943de6c4d5557b7953a4be8db9785c4b3e), [`4ffffaf`](https://github.com/mastra-ai/mastra/commit/4ffffaf5cac84e06caeb94be4d7f1a545d39bcb2), [`6208dca`](https://github.com/mastra-ai/mastra/commit/6208dca7b29881679c62c133bc21d9d19e951e43), [`b8ef62f`](https://github.com/mastra-ai/mastra/commit/b8ef62f268642d2a06db335bda92f76ba7d8ce01), [`3f626c1`](https://github.com/mastra-ai/mastra/commit/3f626c1a259a229b82231d8319e073c00ca3955b), [`4708010`](https://github.com/mastra-ai/mastra/commit/4708010a263c73d266be55791a7ca3ff691b295b), [`85caa02`](https://github.com/mastra-ai/mastra/commit/85caa02cf85c9af8cfa6e41ae9bf01d99c32f7c4), [`c1540b7`](https://github.com/mastra-ai/mastra/commit/c1540b7d19313b109e5b11cac4a4bc1289e63b88), [`d340a72`](https://github.com/mastra-ai/mastra/commit/d340a724b6cbcdae259ac64227145e5a6184834a), [`a632bca`](https://github.com/mastra-ai/mastra/commit/a632bca5a5203ab0be8eb663f4ab392f24460224), [`b8abc19`](https://github.com/mastra-ai/mastra/commit/b8abc194aa0929373666fe6e40f681149e493a2a), [`b5a9b64`](https://github.com/mastra-ai/mastra/commit/b5a9b6439ac4fbdd42a9fa1e0689ea10f58ae5db)]:
+  - @mastra/core@1.87.0-alpha.19
+
 ## 1.39.0-alpha.7
 
 ### Patch Changes
