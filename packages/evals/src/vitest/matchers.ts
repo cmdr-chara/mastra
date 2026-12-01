@@ -45,15 +45,18 @@ function isRunEvalsResult(value: unknown): value is RunEvalsResult {
   );
 }
 
-function invalidReceived(matcherName: string, received: unknown) {
-  return {
-    pass: false,
-    message: () =>
-      `${matcherName} expected a RunEvalsResult (the return value of runEvals), received: ${JSON.stringify(received)}`,
-  };
+function invalidReceived(matcherName: string, received: unknown): never {
+  const isThenable =
+    typeof received === 'object' && received !== null && typeof (received as { then?: unknown }).then === 'function';
+  const detail = isThenable ? 'a Promise (did you forget to await runEvals?)' : JSON.stringify(received);
+  throw new Error(`${matcherName} expected a RunEvalsResult (the return value of runEvals), received: ${detail}`);
 }
 
 function lookupScore(scores: Record<string, any>, scorerName: string): number | undefined {
+  // Scorer ids may themselves contain dots (e.g. `judge-gpt-4.1`): try the exact key first,
+  // then fall back to treating the name as a dotted path for categorized configs.
+  const exact = scores[scorerName];
+  if (typeof exact === 'number') return exact;
   const direct = scorerName.split('.').reduce<any>((acc, key) => (acc == null ? undefined : acc[key]), scores);
   return typeof direct === 'number' ? direct : undefined;
 }
@@ -88,11 +91,9 @@ export const evalMatchers = {
     if (!isRunEvalsResult(received)) return invalidReceived('toHaveScoreAbove', received);
     const score = lookupScore(received.scores, scorerName);
     if (score === undefined) {
-      return {
-        pass: false,
-        message: () =>
-          `scorer "${scorerName}" not found in result. Available scorers: ${availableScorers(received.scores).join(', ') || '(none)'}`,
-      };
+      throw new Error(
+        `scorer "${scorerName}" not found in result. Available scorers: ${availableScorers(received.scores).join(', ') || '(none)'}`,
+      );
     }
     return {
       pass: score > min,
@@ -107,11 +108,9 @@ export const evalMatchers = {
     if (!isRunEvalsResult(received)) return invalidReceived('toHaveScoreBelow', received);
     const score = lookupScore(received.scores, scorerName);
     if (score === undefined) {
-      return {
-        pass: false,
-        message: () =>
-          `scorer "${scorerName}" not found in result. Available scorers: ${availableScorers(received.scores).join(', ') || '(none)'}`,
-      };
+      throw new Error(
+        `scorer "${scorerName}" not found in result. Available scorers: ${availableScorers(received.scores).join(', ') || '(none)'}`,
+      );
     }
     return {
       pass: score < max,
@@ -131,10 +130,7 @@ export const evalMatchers = {
       ),
     ];
     if (gates.length === 0) {
-      return {
-        pass: false,
-        message: () => `no gates were configured on this eval run`,
-      };
+      throw new Error(`no gates were configured on this eval run`);
     }
     const failed = gates.filter(g => !g.passed);
     return {
@@ -155,10 +151,7 @@ export const evalMatchers = {
       ),
     ];
     if (thresholds.length === 0) {
-      return {
-        pass: false,
-        message: () => `no scorer thresholds were configured on this eval run`,
-      };
+      throw new Error(`no scorer thresholds were configured on this eval run`);
     }
     const failed = thresholds.filter(t => !t.passed);
     return {

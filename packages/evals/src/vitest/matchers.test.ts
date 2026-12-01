@@ -70,6 +70,30 @@ describe('eval matchers', () => {
       expect(result).toHaveScoreAbove('agent.quality', 0.5);
     });
 
+    it('resolves scorer ids containing dots as exact keys', () => {
+      const result = makeResult({ scores: { 'judge-gpt-4.1': 0.8 } as any });
+      expect(result).toHaveScoreAbove('judge-gpt-4.1', 0.5);
+      expect(() => expect(result).not.toHaveScoreAbove('judge-gpt-4.1', 0.5)).toThrowError(
+        /not to be above 0.5/,
+      );
+    });
+
+    it('throws on unknown scorers even when negated', () => {
+      expect(() => expect(makeResult()).not.toHaveScoreAbove('relevanc', 0.5)).toThrowError(/not found in result/);
+      expect(() => expect(makeResult()).not.toHaveScoreBelow('relevanc', 0.5)).toThrowError(/not found in result/);
+    });
+
+    it('throws on non-RunEvalsResult values even when negated', () => {
+      expect(() => expect({ nope: true }).not.toHaveScoreAbove('relevance', 0.5)).toThrowError(
+        /expected a RunEvalsResult/,
+      );
+    });
+
+    it('mentions awaiting when the received value is a promise', () => {
+      const promise = Promise.resolve(makeResult());
+      expect(() => expect(promise).not.toHaveScoreAbove('relevance', 0.5)).toThrowError(/forget to await/);
+    });
+
     it('supports negated matchers', () => {
       expect(makeResult()).not.toHaveScoreAbove('relevance', 0.9);
     });
@@ -90,6 +114,10 @@ describe('eval matchers', () => {
 
     it('fails when no gates were configured', () => {
       expect(() => expect(makeResult()).toPassGates()).toThrowError(/no gates were configured/);
+    });
+
+    it('throws when no gates were configured even when negated', () => {
+      expect(() => expect(makeResult()).not.toPassGates()).toThrowError(/no gates were configured/);
     });
   });
 
@@ -116,6 +144,10 @@ describe('eval matchers', () => {
 
     it('fails when no thresholds were configured', () => {
       expect(() => expect(makeResult()).toPassThresholds()).toThrowError(/no scorer thresholds were configured/);
+    });
+
+    it('throws when no thresholds were configured even when negated', () => {
+      expect(() => expect(makeResult()).not.toPassThresholds()).toThrowError(/no scorer thresholds were configured/);
     });
   });
 });
