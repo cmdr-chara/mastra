@@ -349,54 +349,68 @@ function decodeCursor(cursor: string | undefined, length: number): string[] | un
   throw new KnowledgeInvalidCursorError(cursor);
 }
 
-function escapeLike(value: string): string {
-  return value.replace(/[=%_]/g, match => `=${match}`);
-}
-
-let nonAsciiCapitals: [capital: string, lower: string][] | undefined;
+let capitalsByLower: Map<string, string> | undefined;
 
 /**
- * Every non-ASCII character JavaScript lowercases to something else (Á, Ж, Σ, İ, the Kelvin sign…),
- * with its lowercase. SQLite's `lower()` changes ASCII letters only. Cased scripts all sit below
- * U+20000.
+ * For each lowercase letter, the non-ASCII characters JavaScript lowercases to it (á ← Á,
+ * в ← В, k ← the Kelvin sign…). SQLite's `lower()` changes ASCII letters only. Cased scripts all
+ * sit below U+20000. İ lowercases to two characters and is handled in {@link knowledgeSearchGlobs}.
  */
-function nonAsciiCapitalTable(): [string, string][] {
-  if (!nonAsciiCapitals) {
-    nonAsciiCapitals = [];
+function nonAsciiCapitalsByLower(): Map<string, string> {
+  if (!capitalsByLower) {
+    capitalsByLower = new Map();
     for (let cp = 0x80; cp < 0x20000; cp++) {
       const char = String.fromCodePoint(cp);
       const lower = char.toLowerCase();
-      if (lower !== char) nonAsciiCapitals.push([char, lower]);
+      if (lower !== char && [...lower].length === 1)
+        capitalsByLower.set(lower, (capitalsByLower.get(lower) ?? '') + char);
     }
+    // JavaScript lowercases Σ to ς at the end of a word, so a query's ς can match a stored Σ too.
+    capitalsByLower.set('ς', 'Σ');
   }
-  return nonAsciiCapitals;
+  return capitalsByLower;
 }
 
-/** Whether some match of `word` in lowercased text can use part of `lower`, the lowercase of one capital. */
-function lowerCanJoinMatch(lower: string, word: string): boolean {
-  if (word.includes(lower) || lower.includes(word)) return true;
-  for (let cut = 1; cut < lower.length; cut++) {
-    if (word.startsWith(lower.slice(cut)) || word.endsWith(lower.slice(0, cut))) return true;
-  }
-  return false;
+const DOTTED_CAPITAL_I = '\u0130';
+const COMBINING_DOT = '\u0307';
+const MAX_DOTTED_I_VARIANTS = 8;
+
+/** One GLOB pattern piece matching `char`, or any stored character that lowercases to it. */
+function globChar(char: string, extra = ''): string {
+  const set = (nonAsciiCapitalsByLower().get(char) ?? '') + extra;
+  if (set) return `[${char}${set}]`;
+  return '*?['.includes(char) ? `[${char}]` : char;
 }
 
 /**
- * SQL that lowercases `column` the way JavaScript does for the given search words, so a stored
- * "Área" or "Возврат" matches "área" or "возврат" (#31774). `lower()` folds ASCII; each non-ASCII
- * capital that could take part in a match of some word is folded with `replace()`. Capitals that
- * can't are left alone, so an ASCII query pays nothing extra unless it could match through the
- * Kelvin sign or a dotted capital I. One gap remains: JavaScript lowercases a word-final Σ to ς,
- * and this folds every Σ to σ.
+ * GLOB patterns, to test against `lower(column)`, that together match where JavaScript's
+ * `column.toLowerCase().includes(word)` does (#31774), for a word already lowercased in JavaScript.
+ * `lower()` folds ASCII; each word letter that a non-ASCII capital lowercases to becomes a class
+ * such as `[áÁ]`. Patterns are bound as parameters, so the SQL stays the same size whatever the
+ * query's script. İ lowercases to i plus a combining dot, so a word holding that pair, starting
+ * with the dot or ending in i gets patterns where the stored İ stands for it.
  */
-export function jsLowerSql(column: string, words: string[]): string {
-  let sql = `lower(COALESCE(${column}, ''))`;
-  for (const [capital, lower] of nonAsciiCapitalTable()) {
-    if (words.some(word => lowerCanJoinMatch(lower, word))) {
-      sql = `replace(${sql}, '${capital.replace(/'/g, "''")}', '${lower.replace(/'/g, "''")}')`;
+export function knowledgeSearchGlobs(word: string): string[] {
+  const chars = [...word];
+  const patterns: string[] = [];
+  const build = (at: number, prefix: string) => {
+    if (patterns.length >= MAX_DOTTED_I_VARIANTS) return;
+    if (at === chars.length) {
+      patterns.push(`*${prefix}*`);
+      return;
     }
-  }
-  return sql;
+    const char = chars[at]!;
+    const last = at === chars.length - 1;
+    if (char === 'i' && chars[at + 1] === COMBINING_DOT) {
+      build(at + 2, prefix + DOTTED_CAPITAL_I);
+      build(at + 1, prefix + globChar('i'));
+      return;
+    }
+    const takesDottedI = (char === COMBINING_DOT && at === 0) || (char === 'i' && last);
+    build(at + 1, prefix + globChar(char, takesDottedI ? DOTTED_CAPITAL_I : ''));
+  };
+  build(0, '');
+  return patterns;
 }
 
 interface Fragment {
@@ -2071,28 +2085,28 @@ export class LibSQLKnowledgePages implements KnowledgePageStore {
     if (!words.length) return [];
     const phrase = input.query.trim().toLowerCase().replace(/\s+/g, ' ');
     const limit = Math.max(1, input.limit ?? 20);
-    const likes = words.map(word => `%${escapeLike(word)}%`);
+    const globs = words.map(knowledgeSearchGlobs);
     const readable = pageReadable('p', input.read);
     const scopeFilter = input.scopeIds ? ` AND p.scopeId IN (SELECT value FROM json_each(?))` : '';
     const scopeArgs: InValue[] = input.scopeIds ? [jsonList(input.scopeIds)] : [];
-    const folded = new Map<string, string>();
-    const field = (column: string) => {
-      if (!folded.has(column)) folded.set(column, jsLowerSql(column, words));
-      return `${folded.get(column)} LIKE ? ESCAPE '='`;
-    };
+    const field = (column: string, word: number) =>
+      `(${globs[word]!.map(() => `lower(COALESCE(${column}, '')) GLOB ?`).join(' OR ')})`;
     const pageMatch = words
-      .map(() => `(${field('p.name')} OR ${field('p.description')} OR ${field('p.body')})`)
+      .map((_, w) => `(${field('p.name', w)} OR ${field('p.description', w)} OR ${field('p.body', w)})`)
       .join(' OR ');
     const pageScore = words
       .map(
-        () =>
-          `(CASE WHEN ${field('p.name')} THEN ${KNOWLEDGE_SEARCH_WEIGHTS.name} WHEN ${field('p.description')} THEN ${KNOWLEDGE_SEARCH_WEIGHTS.description} WHEN ${field('p.body')} THEN ${KNOWLEDGE_SEARCH_WEIGHTS.body} ELSE 0 END)`,
+        (_, w) =>
+          `(CASE WHEN ${field('p.name', w)} THEN ${KNOWLEDGE_SEARCH_WEIGHTS.name} WHEN ${field('p.description', w)} THEN ${KNOWLEDGE_SEARCH_WEIGHTS.description} WHEN ${field('p.body', w)} THEN ${KNOWLEDGE_SEARCH_WEIGHTS.body} ELSE 0 END)`,
       )
       .join(' + ');
     const pageCount = words
-      .map(() => `(CASE WHEN ${field('p.name')} OR ${field('p.description')} OR ${field('p.body')} THEN 1 ELSE 0 END)`)
+      .map(
+        (_, w) =>
+          `(CASE WHEN ${field('p.name', w)} OR ${field('p.description', w)} OR ${field('p.body', w)} THEN 1 ELSE 0 END)`,
+      )
       .join(' + ');
-    const triple = likes.flatMap(like => [like, like, like]);
+    const triple = globs.flatMap(patterns => [...patterns, ...patterns, ...patterns]);
     const pageRows = await this.#query(
       this.#read,
       `SELECT p.* FROM "${T.pages}" p WHERE p.deletedAt IS NULL AND p.isScope = 0 AND ${readable.sql}${scopeFilter} AND (${pageMatch}) ORDER BY CASE WHEN instr(p.canonicalName, ?) > 0 THEN 0 ELSE 1 END, (${pageCount}) DESC, (${pageScore}) DESC, p.updatedAt DESC, p.id ASC LIMIT ?`,
@@ -2101,12 +2115,12 @@ export class LibSQLKnowledgePages implements KnowledgePageStore {
     const hits: KnowledgePageSearchHit[] = pageRows.map(row => ({ type: 'page', page: toPage(row) }));
     if (hits.length >= limit) return hits;
     const noteVisible = noteReadable('n', input.read);
-    const noteText = jsLowerSql('n.text', words);
-    const noteHas = words.map(() => `${noteText} LIKE ? ESCAPE '='`);
+    const noteHas = words.map((_, w) => field('n.text', w));
+    const noteArgs = globs.flat();
     const noteRows = await this.#query(
       this.#read,
       `SELECT n.* FROM "${T.notes}" n JOIN "${T.pages}" p ON p.id = n.pageId WHERE n.deletedAt IS NULL AND p.deletedAt IS NULL${scopeFilter} AND (${noteHas.join(' OR ')}) AND ${noteVisible.sql} ORDER BY (${noteHas.map(has => `(CASE WHEN ${has} THEN 1 ELSE 0 END)`).join(' + ')}) DESC, n.updatedAt DESC, n.id DESC LIMIT ?`,
-      [...scopeArgs, ...likes, ...noteVisible.args, ...likes, limit - hits.length],
+      [...scopeArgs, ...noteArgs, ...noteVisible.args, ...noteArgs, limit - hits.length],
     );
     const notes = await this.#hydrateNotes(this.#read, noteRows);
     for (const note of notes) {
